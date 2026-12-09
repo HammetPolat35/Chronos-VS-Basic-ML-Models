@@ -1,4 +1,0 @@
-chronos-forecasting==3.0.0
-pandas
-numpy
-matplotlib>=3.7
