@@ -32,6 +32,9 @@ def forecast_day(pipeline, past, day, use_covariates):
         future = day[["timestamp", *covariates]].copy()
         future["item_id"] = "turkiye"
         kwargs["future_df"] = future
+    # Pass the extended context explicitly, rather than relying on defaults.
+    if len(past) > 8192:
+        kwargs["context_length"] = len(past)
     # Never supply the actual target for the forecast day.
     prediction = pipeline.predict_df(context, **kwargs)
     prediction["timestamp"] = pd.to_datetime(prediction["timestamp"])
@@ -49,15 +52,20 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--variant", choices=VARIANTS, required=True)
     p.add_argument("--data-dir", type=Path, default=DATA_DIR)
-    p.add_argument("--output-dir", type=Path, default=RESULTS_DIR / "chronos")
+    p.add_argument("--output-dir", type=Path, default=None,
+                   help="Defaults to results/chronos for 8192 hours, otherwise results/chronos_<context>.")
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument("--context-length", type=int, default=8192)
     p.add_argument("--chronos3-size", choices=["tiny", "mini", "small", "base", "large"], default="small")
     p.add_argument("--max-days", type=int, default=None,
                    help="Optional incremental run limit; rerun to continue.")
     args = p.parse_args()
-    if not 24 <= args.context_length <= 8192:
-        p.error("Use a common context length in [24, 8192] for all variants")
+    max_context = 32768 if args.variant == "chronos3" else 8192
+    if not 24 <= args.context_length <= max_context:
+        p.error(f"{args.variant}: context length must be in [24, {max_context}]")
+    if args.output_dir is None:
+        args.output_dir = RESULTS_DIR / ("chronos" if args.context_length == 8192
+                                         else f"chronos_{args.context_length}")
     if args.max_days is not None and args.max_days < 1:
         p.error("--max-days must be positive")
 
@@ -109,6 +117,15 @@ def main():
         return
     cls = Chronos3Pipeline if args.variant == "chronos3" else Chronos2Pipeline
     pipeline = cls.from_pretrained(model_id, device_map=args.device)
+    if args.context_length > 8192:
+        capacity = getattr(pipeline, "model_context_length", None)
+        if capacity is None or capacity < args.context_length:
+            raise RuntimeError(
+                f"Loaded pipeline reports context capacity {capacity}; "
+                f"requested {args.context_length}. Check model and chronos-forecasting version."
+            )
+        print(f"Chronos-3 context: {args.context_length:,} hourly observations; "
+              f"loaded model capacity: {capacity:,}", flush=True)
     remaining = days[already:]
     if args.max_days is not None:
         remaining = remaining[:args.max_days]
@@ -117,6 +134,9 @@ def main():
         past = history.iloc[max(0, position - args.context_length):position]
         if len(past) < args.context_length or past.timestamp.iloc[-1] >= origin:
             raise ValueError("Insufficient history or future leakage")
+        if step == already + 1:
+            print(f"Forecast origin {origin} | context {len(past):,} hours: "
+                  f"{past.timestamp.iloc[0]} to {past.timestamp.iloc[-1]}", flush=True)
         with torch.inference_mode():
             values = forecast_day(pipeline, past, day, use_covariates)
         block = pd.DataFrame({"timestamp": day.timestamp.to_numpy(), args.variant: values})

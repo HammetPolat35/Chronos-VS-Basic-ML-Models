@@ -1,5 +1,7 @@
 """English quarterly plots and hourly error comparisons for all seven methods."""
 import argparse
+import hashlib
+import json
 from pathlib import Path
 
 import matplotlib
@@ -86,6 +88,29 @@ def load_all(args):
     for col in CHRONOS:
         other = read_predictions(args.chronos_dir / f"{col}.csv", expected, [col])
         data[col] = other[col].to_numpy()
+    if args.chronos3_long_dir is not None:
+        short_meta_path = args.chronos_dir / "chronos3.json"
+        long_meta_path = args.chronos3_long_dir / "chronos3.json"
+        short_meta = json.loads(short_meta_path.read_text())
+        long_meta = json.loads(long_meta_path.read_text())
+        digest = hashlib.sha256()
+        for name in ("train.csv", "test.csv"):
+            digest.update((args.data_dir / name).read_bytes())
+        expected_hash = digest.hexdigest()
+        for meta, length in ((short_meta, 8192), (long_meta, 32768)):
+            if (meta.get("variant") != "chronos3"
+                    or meta.get("context_length") != length
+                    or meta.get("dataset_sha256") != expected_hash):
+                raise ValueError("Chronos-3 metadata has wrong context or dataset; use matching runs")
+        for name in ("model", "quantile", "covariates", "chronos_version"):
+            if name not in short_meta or short_meta[name] != long_meta.get(name):
+                raise ValueError(f"Chronos-3 settings differ: {name}")
+        if short_meta.get("device") != long_meta.get("device"):
+            print("WARNING: context experiments used different devices; record this in the report.")
+        other = read_predictions(args.chronos3_long_dir / "chronos3.csv", expected, ["chronos3"])
+        data["chronos3_32768"] = other.chronos3.to_numpy()
+        MODELS["chronos3"] = ("Chronos-3 (8,192 h)", "#6C52B5", "-.")
+        MODELS["chronos3_32768"] = ("Chronos-3 (32,768 h)", "#BD2053", "-")
     return data
 
 
@@ -240,7 +265,7 @@ def eid_windows(data):
                 legend = lines
             style_axes(ax, start, end, dense=True)
             ax.set_title(f"{label} {year}", loc="left", fontsize=13.5,
-                         weight="semibold", pad=10, color="#24364A")
+                         weight="bold", pad=10, color="#24364A")
             if col == 0:
                 ax.set_ylabel("Hourly consumption (GWh)")
     fig.text(.075, .965, "Forecasts around Eid holidays", fontsize=22, weight="bold", va="top", color="#182A3B")
@@ -263,6 +288,17 @@ def metrics_table(data, out):
     report["model"] = report.model.map(lambda x: MODELS[x][0])
     report["group"] = report.group.map(GROUP_NAMES)
     report.to_csv(out / "error_comparison_all_groups.csv", index=False)
+    if "chronos3_32768" in MODELS:
+        labels = [MODELS[col][0] for col in ("chronos3", "chronos3_32768")]
+        context_report = report[report.model.isin(labels)].copy()
+        context_report.to_csv(out / "chronos3_context_comparison.csv", index=False)
+        print("\nChronos-3 context comparison (MAPE %, same forecast timestamps):")
+        pivot_context = context_report[context_report.period == "2025–2026"].pivot(
+            index="group", columns="model", values="mape_percent"
+        ).reindex(columns=labels)
+        pivot_context["Change (percentage points)"] = pivot_context[labels[1]] - pivot_context[labels[0]]
+        print(pivot_context.round(3).to_string())
+
     main = report[(report.period == "2025–2026") & (report.group == "Overall")].copy()
     pivot = report[report.period == "2025–2026"].pivot(index="model", columns="group", values="mape_percent")
     summary = main[["model", "mae", "rmse", "mape_percent", "wape_percent"]].copy()
@@ -276,7 +312,7 @@ def metrics_table(data, out):
     display = summary.copy()
     for c in display.columns[1:]:
         display[c] = display[c].map(lambda v: f"{v:,.2f}")
-    fig, ax = plt.subplots(figsize=(15, 4.8), layout="constrained")
+    fig, ax = plt.subplots(figsize=(15, 5.3 if "chronos3_32768" in MODELS else 4.8), layout="constrained")
     ax.axis("off")
     ax.set_title("Forecast Error Comparison — 2025–2026\nHourly test observations",
                  loc="left", fontsize=15, fontweight="bold", pad=20)
@@ -308,10 +344,15 @@ def main():
     p.add_argument("--data-dir", type=Path, default=DATA_DIR)
     p.add_argument("--boosting-predictions", type=Path, default=RESULTS_DIR / "calendar" / "predictions.csv")
     p.add_argument("--chronos-dir", type=Path, default=RESULTS_DIR / "chronos")
-    p.add_argument("--output-dir", type=Path, default=RESULTS_DIR / "final")
+    p.add_argument("--chronos3-long-dir", type=Path, default=None,
+                   help="Optionally add 32,768-hour Chronos-3 forecasts to all comparisons.")
+    p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--resolution", choices=["daily", "hourly"], default="daily")
     p.add_argument("--no-smooth", action="store_true", help="Use straight segments between daily means")
     args = p.parse_args()
+    if args.output_dir is None:
+        args.output_dir = RESULTS_DIR / ("final" if args.chronos3_long_dir is None
+                                         else "final_context_comparison")
     data = load_all(args)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     data.to_csv(args.output_dir / "all_hourly_predictions.csv", index=False)

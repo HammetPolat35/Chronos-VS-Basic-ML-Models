@@ -1,0 +1,17 @@
+{
+  "model": "amazon/chronos-3-small",
+  "variant": "chronos3",
+  "context_length": 32768,
+  "quantile": 0.5,
+  "covariates": [
+    "hour",
+    "is_weekend",
+    "is_public_holiday",
+    "is_ramadan",
+    "is_kurban",
+    "is_arife"
+  ],
+  "dataset_sha256": "a07afe87284fe07542645c6bbee70a8df5b7ed36ef09a62fea1708ccc6bd5f14",
+  "chronos_version": "3.0.0",
+  "device": "cuda"
+}
